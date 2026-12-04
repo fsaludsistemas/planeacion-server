@@ -27,6 +27,35 @@ const extractNumber = (text) => {
   return match ? match[0] : '';
 };
 
+const cleanCellText = (value) =>
+  String(value ?? '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim();
+
+const isValidIndicatorNumber = (value) => {
+  const text = cleanCellText(value);
+  if (!text) return false;
+  if (!/^\d+(?:[.,]\d+)*$/.test(text)) return false;
+  const numericValue = Number(text.replace(',', '.'));
+  return !Number.isFinite(numericValue) || numericValue > 0;
+};
+
+// El número del indicador es la clave estable dentro de cada dependencia.
+// Se normalizan formatos equivalentes como 1, 01 y 1.0 para no duplicarlos.
+const normalizeIndicatorNumber = (value) => {
+  const text = cleanCellText(value);
+  if (!text) return '';
+
+  const numericValue = Number(text.replace(',', '.'));
+  return Number.isFinite(numericValue) ? String(numericValue) : text;
+};
+
+const getIndicatorKey = (dependencyId, indicatorNumber) => {
+  const normalizedNumber = normalizeIndicatorNumber(indicatorNumber);
+  if (!normalizedNumber) return '';
+  return `${String(dependencyId ?? '').trim()}::${normalizedNumber}`;
+};
+
 const getClient = () => {
   const clientEmail = process.env.CLIENT_EMAIL || process.env.client_email;
   const rawKey = process.env.PRIVATE_KEY || process.env.private_key || '';
@@ -90,13 +119,21 @@ const withQuotaRetry = async (operation, label) => {
 
 const findColumnIndex = (headers, candidateNames) => {
   const normalizedHeaders = headers.map(normalizeText);
+
+  for (const candidate of candidateNames) {
+    const normCandidate = normalizeText(candidate);
+    const idx = normalizedHeaders.findIndex((h) => h && h === normCandidate);
+    if (idx !== -1) return idx;
+  }
+
   for (const candidate of candidateNames) {
     const normCandidate = normalizeText(candidate);
     const idx = normalizedHeaders.findIndex(
-      (h) => h === normCandidate || h.includes(normCandidate) || normCandidate.includes(h)
+      (h) => h && (h.includes(normCandidate) || (h.length >= 4 && normCandidate.includes(h)))
     );
     if (idx !== -1) return idx;
   }
+
   return -1;
 };
 
@@ -136,9 +173,9 @@ async function syncAllSheets() {
     'PROGRAMAS_INST!A1:C50',
     'INDICADORES_RESULTADO!A1:C350',
     'RESPONDE_A!A1:B20',
-    'INDICADORES_PRODUCTO!A1:P600',
-    'METAS!A1:J600',
-    'AVANCES!A1:J600',
+    'INDICADORES_PRODUCTO!A:Q',
+    'METAS!A:J',
+    'AVANCES!A:J',
   ];
 
   // Un batchGet reemplaza diez lecturas independientes del spreadsheet central.
@@ -293,6 +330,17 @@ async function syncAllSheets() {
   const avancesUpdates = [];
   const summaryResults = [];
 
+  // La combinación dependencia + número de indicador es la identidad del
+  // registro. Se conserva el primer registro si la hoja central ya contiene
+  // duplicados, evitando que una nueva sincronización agregue más.
+  const existingIndicadorByKey = new Map();
+  existingIndicadores.forEach((indicator) => {
+    const key = getIndicatorKey(indicator.id_dependencia, indicator.numero_indicador);
+    if (key && !existingIndicadorByKey.has(key)) {
+      existingIndicadorByKey.set(key, indicator);
+    }
+  });
+
   // 2. Procesar cada dependencia
   for (const dep of activeDependencias) {
     console.log(`\n--- Procesando: ${dep.nombre} (ID Dep: ${dep.id_dependencia}) ---`);
@@ -309,11 +357,11 @@ async function syncAllSheets() {
         () => Promise.all([
           sheets.spreadsheets.values.get({
             spreadsheetId: dep.spreadsheetId,
-            range: `'${dep.sheetName}'!A2:Z300`,
+            range: `'${dep.sheetName}'!A2:Z`,
           }),
           sheets.spreadsheets.get({
             spreadsheetId: dep.spreadsheetId,
-            ranges: [`'${dep.sheetName}'!A1:A300`],
+            ranges: [`'${dep.sheetName}'!A1:A`],
             fields: 'sheets(data(rowMetadata(hiddenByUser,hiddenByFilter)))',
           }),
           sheets.spreadsheets.get({
@@ -494,7 +542,10 @@ async function syncAllSheets() {
     let depInserted = 0;
     let depUnchanged = 0;
     let depHidden = 0;
+    let depSkippedWithoutNumber = 0;
+    let depSkippedDuplicateNumber = 0;
     const depChangesLog = [];
+    const sourceIndicatorKeys = new Set();
 
     for (let r = dataStartIndex; r < depData.length; r++) {
       const sheetRowNum = r + 2; // Fila 1-indexed en Google Sheets
@@ -510,10 +561,26 @@ async function syncAllSheets() {
       const row = depData[r];
       if (!row || row.length === 0) continue;
 
-      const numInd = String(row[colNumInd] ?? '').trim();
-      const nombre = String(row[colNombre] ?? '').trim();
+      const numInd = cleanCellText(row[colNumInd]);
+      const nombre = cleanCellText(row[colNombre]);
 
-      if (!numInd && !nombre) continue; // Fila vacía
+      // Una fila sin número válido de indicador o sin nombre no representa un
+      // indicador sincronizable (ej. filas de totales, promedios o conteos).
+      if (!isValidIndicatorNumber(numInd) || !nombre) {
+        depSkippedWithoutNumber++;
+        continue;
+      }
+
+      const normalizedNumInd = normalizeIndicatorNumber(numInd);
+      const indicatorKey = getIndicatorKey(dep.id_dependencia, normalizedNumInd);
+      if (sourceIndicatorKeys.has(indicatorKey)) {
+        depSkippedDuplicateNumber++;
+        console.warn(
+          `  ⚠️ Número de indicador repetido en ${dep.nombre}: "${numInd}". Se conserva la primera fila.`
+        );
+        continue;
+      }
+      sourceIndicatorKeys.add(indicatorKey);
       depRead++;
 
       // Mapear campos
@@ -541,15 +608,12 @@ async function syncAllSheets() {
       const meta2030 = col2030 !== -1 ? String(row[col2030] ?? '').trim() : '';
 
       // Buscar si existe en la BD central
-      const existing = existingIndicadores.find(
-        (i) =>
-          String(i.id_dependencia) === String(dep.id_dependencia) &&
-          String(i.numero_indicador) === String(numInd)
-      );
+      const existing = existingIndicadorByKey.get(indicatorKey);
 
       if (existing) {
         // DETECTAR CAMBIOS EN INDICADORES_PRODUCTO
         const indDiffs = [];
+        const currentNumeroIndicador = normalizeIndicatorNumber(existing.numero_indicador);
         const currentNombre = String(existing.nombre || '').trim();
         const currentLogro = String(existing.logro || '').trim();
         const currentEje = String(existing.eje || '').trim();
@@ -560,6 +624,9 @@ async function syncAllSheets() {
         const currentResultado = String(existing.id_indicador_resultado || '').trim();
         const currentRespondeA = String(existing.id_responde_a || '').trim();
 
+        if (currentNumeroIndicador !== normalizedNumInd) {
+          indDiffs.push(`Número de indicador: "${existing.numero_indicador || '(vacío)'}" -> "${normalizedNumInd}"`);
+        }
         if (nombre && currentNombre !== nombre) {
           indDiffs.push(`Nombre: "${currentNombre}" -> "${nombre}"`);
         }
@@ -603,12 +670,15 @@ async function syncAllSheets() {
           if (idRespondeA) updatedRow[10] = idRespondeA;
           if (rawLogro) updatedRow[11] = String(rawLogro).trim();
           if (idEje) updatedRow[14] = idEje;
-          updatedRow[15] = numInd;
+          updatedRow[15] = normalizedNumInd;
 
           indicadoresUpdates.push({
             range: `INDICADORES_PRODUCTO!A${existing.rowIndex}:Q${existing.rowIndex}`,
             values: [updatedRow],
           });
+
+          existing.numero_indicador = normalizedNumInd;
+          existingIndicadorByKey.set(indicatorKey, existing);
         }
 
         // DETECTAR CAMBIOS EN METAS
@@ -729,11 +799,16 @@ async function syncAllSheets() {
           '',  // responsable
           'FALSE',
           idEje || '',
-          numInd,
+          normalizedNumInd,
           'TRUE', // aplica_estadisticas
         ];
 
         newIndicadoresToAppend.push(newIndRow);
+        existingIndicadorByKey.set(indicatorKey, {
+          id: newIndId,
+          id_dependencia: String(dep.id_dependencia),
+          numero_indicador: normalizedNumInd,
+        });
 
         // Crear fila de METAS
         maxMetaId++;
@@ -776,7 +851,7 @@ async function syncAllSheets() {
 
         depChangesLog.push({
           type: 'INSERT',
-          numInd,
+          numInd: normalizedNumInd,
           id: newIndId,
           nombre,
           diffs: [
@@ -796,6 +871,12 @@ async function syncAllSheets() {
     console.log(`  • Con actualizaciones: ${depUpdated}`);
     console.log(`  • Nuevos creados: ${depInserted}`);
     console.log(`  • Sin cambios (al día): ${depUnchanged}`);
+    if (depSkippedWithoutNumber > 0) {
+      console.log(`  • Filas omitidas sin número de indicador: ${depSkippedWithoutNumber}`);
+    }
+    if (depSkippedDuplicateNumber > 0) {
+      console.log(`  • Filas omitidas por número de indicador repetido: ${depSkippedDuplicateNumber}`);
+    }
     if (depHidden > 0) {
       console.log(`  • Filas ocultas omitidas: ${depHidden}`);
     }
@@ -823,6 +904,8 @@ async function syncAllSheets() {
       inserted: depInserted,
       unchanged: depUnchanged,
       hidden: depHidden,
+      skippedWithoutNumber: depSkippedWithoutNumber,
+      skippedDuplicateNumber: depSkippedDuplicateNumber,
       changes: depChangesLog,
     });
 
@@ -870,7 +953,7 @@ async function syncAllSheets() {
     console.log(`Agregando ${newIndicadoresToAppend.length} nuevos registros a INDICADORES_PRODUCTO...`);
     await sheets.spreadsheets.values.append({
       spreadsheetId: centralSpreadsheetId,
-      range: 'INDICADORES_PRODUCTO!A:P',
+      range: 'INDICADORES_PRODUCTO!A:Q',
       valueInputOption: 'USER_ENTERED',
       insertDataOption: 'INSERT_ROWS',
       resource: { values: newIndicadoresToAppend },
