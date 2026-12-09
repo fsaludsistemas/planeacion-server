@@ -32,18 +32,24 @@ const cleanCellText = (value) =>
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .trim();
 
+// Las hojas de las dependencias pueden escribir el número como ordinal
+// (por ejemplo, "1°" o "1º"). Para cruzarlo con el catálogo central se usa
+// únicamente la parte numérica.
+const cleanIndicatorNumber = (value) =>
+  cleanCellText(value).replace(/\s*(?:°|º)\s*$/, '');
+
 const isValidIndicatorNumber = (value) => {
-  const text = cleanCellText(value);
+  const text = cleanIndicatorNumber(value);
   if (!text) return false;
   if (!/^\d+(?:[.,]\d+)*$/.test(text)) return false;
   const numericValue = Number(text.replace(',', '.'));
-  return !Number.isFinite(numericValue) || numericValue > 0;
+  return Number.isFinite(numericValue) && numericValue > 0;
 };
 
 // El número del indicador es la clave estable dentro de cada dependencia.
 // Se normalizan formatos equivalentes como 1, 01 y 1.0 para no duplicarlos.
 const normalizeIndicatorNumber = (value) => {
-  const text = cleanCellText(value);
+  const text = cleanIndicatorNumber(value);
   if (!text) return '';
 
   const numericValue = Number(text.replace(',', '.'));
@@ -348,6 +354,7 @@ async function syncAllSheets() {
 
     let depData;
     let rowMetadata = [];
+    let metadataStartRow = 0;
     let depSheetTitles = [];
     let findSheetTitle = () => null;
 
@@ -361,8 +368,9 @@ async function syncAllSheets() {
           }),
           sheets.spreadsheets.get({
             spreadsheetId: dep.spreadsheetId,
-            ranges: [`'${dep.sheetName}'!A1:A`],
-            fields: 'sheets(data(rowMetadata(hiddenByUser,hiddenByFilter)))',
+            ranges: [`'${dep.sheetName}'!A1:Z`],
+            includeGridData: true,
+            fields: 'sheets(properties(title),data(startRow,rowMetadata(hiddenByUser,hiddenByFilter)))',
           }),
           sheets.spreadsheets.get({
             spreadsheetId: dep.spreadsheetId,
@@ -372,7 +380,12 @@ async function syncAllSheets() {
         dep.nombre
       );
       depData = res.data.values || [];
-      rowMetadata = metaRes.data.sheets?.[0]?.data?.[0]?.rowMetadata || [];
+      const metadataSheet = (metaRes.data.sheets || []).find(
+        (sheet) => normalizeSheetTitle(sheet.properties?.title) === normalizeSheetTitle(dep.sheetName)
+      );
+      const metadataGrid = metadataSheet?.data?.[0] || {};
+      rowMetadata = metadataGrid.rowMetadata || [];
+      metadataStartRow = metadataGrid.startRow || 0;
       depSheetTitles = (sheetInfoRes.data.sheets || []).map((s) => s.properties.title);
       findSheetTitle = (targetName) => {
         const normTarget = normalizeSheetTitle(targetName);
@@ -400,7 +413,7 @@ async function syncAllSheets() {
       continue;
     }
 
-    if (depData.length < 2) {
+    if (depData.length < 1) {
       console.log('No se encontraron filas de datos en esta hoja.');
       continue;
     }
@@ -467,7 +480,7 @@ async function syncAllSheets() {
     let dataStartIndex = 1;
     if (depData.length > 2) {
       const valRowB = String(depData[1][colNumInd] || '').trim();
-      if (!valRowB || isNaN(Number(valRowB))) {
+      if (!isValidIndicatorNumber(valRowB)) {
         dataStartIndex = 2; // Inicia en la fila 4 (índice 2)
       }
     }
@@ -479,8 +492,8 @@ async function syncAllSheets() {
     for (let r = dataStartIndex; r < depData.length; r++) {
       const sheetRowNum = r + 2;
       const isHidden = Boolean(
-        rowMetadata[sheetRowNum - 1]?.hiddenByUser ||
-        rowMetadata[sheetRowNum - 1]?.hiddenByFilter
+        rowMetadata[sheetRowNum - 1 - metadataStartRow]?.hiddenByUser ||
+        rowMetadata[sheetRowNum - 1 - metadataStartRow]?.hiddenByFilter
       );
       if (isHidden) continue;
 
@@ -546,23 +559,30 @@ async function syncAllSheets() {
     let depSkippedDuplicateNumber = 0;
     const depChangesLog = [];
     const sourceIndicatorKeys = new Set();
+    const hiddenIndicatorKeys = new Set();
 
     for (let r = dataStartIndex; r < depData.length; r++) {
       const sheetRowNum = r + 2; // Fila 1-indexed en Google Sheets
       const isHidden = Boolean(
-        rowMetadata[sheetRowNum - 1]?.hiddenByUser ||
-        rowMetadata[sheetRowNum - 1]?.hiddenByFilter
+        rowMetadata[sheetRowNum - 1 - metadataStartRow]?.hiddenByUser ||
+        rowMetadata[sheetRowNum - 1 - metadataStartRow]?.hiddenByFilter
       );
-      if (isHidden) {
-        depHidden++;
-        continue;
-      }
+      if (isHidden) depHidden++;
 
       const row = depData[r];
       if (!row || row.length === 0) continue;
 
       const numInd = cleanCellText(row[colNumInd]);
       const nombre = cleanCellText(row[colNombre]);
+
+      if (isHidden) {
+        if (isValidIndicatorNumber(numInd)) {
+          hiddenIndicatorKeys.add(
+            getIndicatorKey(dep.id_dependencia, normalizeIndicatorNumber(numInd))
+          );
+        }
+        continue;
+      }
 
       // Una fila sin número válido de indicador o sin nombre no representa un
       // indicador sincronizable (ej. filas de totales, promedios o conteos).
@@ -623,6 +643,7 @@ async function syncAllSheets() {
         const currentPrograma = String(existing.id_programa_inst || '').trim();
         const currentResultado = String(existing.id_indicador_resultado || '').trim();
         const currentRespondeA = String(existing.id_responde_a || '').trim();
+        const currentAplicaEstadistica = String(existing.aplica_estadisticas || '').trim();
 
         if (currentNumeroIndicador !== normalizedNumInd) {
           indDiffs.push(`Número de indicador: "${existing.numero_indicador || '(vacío)'}" -> "${normalizedNumInd}"`);
@@ -654,10 +675,15 @@ async function syncAllSheets() {
         if (idRespondeA && currentRespondeA !== idRespondeA) {
           indDiffs.push(`Responde A ID: "${currentRespondeA}" -> "${idRespondeA}"`);
         }
+        if (currentAplicaEstadistica.toUpperCase() !== 'TRUE') {
+          indDiffs.push(
+            `Aplica a estadística: "${currentAplicaEstadistica || '(vacío)'}" -> "TRUE" (indicador visible en la hoja de la dependencia)`
+          );
+        }
 
         if (indDiffs.length > 0) {
           const updatedRow = [...(existing.raw || [])];
-          while (updatedRow.length < 16) updatedRow.push('');
+          while (updatedRow.length < 17) updatedRow.push('');
 
           updatedRow[0] = existing.id;
           updatedRow[1] = String(dep.id_dependencia);
@@ -671,6 +697,7 @@ async function syncAllSheets() {
           if (rawLogro) updatedRow[11] = String(rawLogro).trim();
           if (idEje) updatedRow[14] = idEje;
           updatedRow[15] = normalizedNumInd;
+          updatedRow[16] = 'TRUE';
 
           indicadoresUpdates.push({
             range: `INDICADORES_PRODUCTO!A${existing.rowIndex}:Q${existing.rowIndex}`,
@@ -864,6 +891,52 @@ async function syncAllSheets() {
         });
         depInserted++;
       }
+    }
+
+    // Los indicadores que no aparecen en la hoja (ocultos o eliminados) dejan
+    // de contar para las estadísticas. Un indicador visible tiene prioridad
+    // si existe una fila duplicada oculta con el mismo número.
+    const inactiveIndicatorKeys = new Set(hiddenIndicatorKeys);
+    existingIndicadores
+      .filter((indicator) => String(indicator.id_dependencia).trim() === String(dep.id_dependencia).trim())
+      .forEach((indicator) => {
+        const indicatorKey = getIndicatorKey(dep.id_dependencia, indicator.numero_indicador);
+        if (indicatorKey && !sourceIndicatorKeys.has(indicatorKey)) {
+          inactiveIndicatorKeys.add(indicatorKey);
+        }
+      });
+
+    const processedInactiveKeys = new Set();
+    for (const indicatorKey of inactiveIndicatorKeys) {
+      if (sourceIndicatorKeys.has(indicatorKey) || processedInactiveKeys.has(indicatorKey)) continue;
+      processedInactiveKeys.add(indicatorKey);
+
+      const existing = existingIndicadorByKey.get(indicatorKey);
+      if (!existing) continue;
+
+      const currentAplicaEstadistica = String(existing.aplica_estadisticas || '').trim();
+      if (currentAplicaEstadistica.toUpperCase() === 'FALSE') continue;
+
+      const reason = hiddenIndicatorKeys.has(indicatorKey)
+        ? 'indicador oculto en la hoja de la dependencia'
+        : 'indicador ausente en la hoja de la dependencia';
+
+      indicadoresUpdates.push({
+        range: `INDICADORES_PRODUCTO!Q${existing.rowIndex}`,
+        values: [['FALSE']],
+      });
+
+      existing.aplica_estadisticas = 'FALSE';
+      depChangesLog.push({
+        type: 'UPDATE',
+        numInd: existing.numero_indicador,
+        id: existing.id,
+        nombre: existing.nombre,
+        diffs: [
+          `Aplica a estadística: ${currentAplicaEstadistica || '(vacío)'} -> FALSE (${reason})`,
+        ],
+      });
+      depUpdated++;
     }
 
     console.log(`\nResumen para ${dep.nombre}:`);
