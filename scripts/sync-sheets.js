@@ -32,6 +32,28 @@ const cleanCellText = (value) =>
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .trim();
 
+const extractSpreadsheetIdFromUrl = (value) => {
+  const match = String(value || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  return match?.[1] || '';
+};
+
+const extractGidFromUrl = (value) => {
+  const match = String(value || '').match(/(?:#|&)gid=(\d+)/);
+  return match?.[1] || '0';
+};
+
+const getSheetNameFromUrl = async (sheets, spreadsheetId, url) => {
+  const response = await sheets.spreadsheets.get({
+    spreadsheetId,
+    fields: 'sheets.properties(sheetId,title)',
+  });
+  const gid = extractGidFromUrl(url);
+  const selected = response.data.sheets?.find(
+    (sheet) => String(sheet.properties.sheetId) === String(gid),
+  ) || response.data.sheets?.[0];
+  return selected?.properties?.title || '';
+};
+
 // Las hojas de las dependencias pueden escribir el número como ordinal
 // (por ejemplo, "1°" o "1º"). Para cruzarlo con el catálogo central se usa
 // únicamente la parte numérica.
@@ -156,7 +178,7 @@ async function syncAllSheets() {
   }
 
   const dependenciasConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-  const activeDependencias = dependenciasConfig.filter((d) => d.enabled !== false);
+  let activeDependencias = dependenciasConfig.filter((d) => d.enabled !== false);
 
   if (activeDependencias.length === 0) {
     console.log('No hay dependencias activas configuradas para sincronizar.');
@@ -168,6 +190,46 @@ async function syncAllSheets() {
   }
 
   const sheets = getClient();
+
+  // El enlace persistente vive en DEPENDENCIAS. El JSON se conserva como
+  // respaldo, pero la hoja central tiene prioridad cuando existe mde_url.
+  const dependenciesResponse = await withQuotaRetry(
+    () => sheets.spreadsheets.values.get({
+      spreadsheetId: centralSpreadsheetId,
+      range: 'DEPENDENCIAS!A1:J100',
+    }),
+    'configuración de MDE'
+  );
+  const dependencyRows = dependenciesResponse.data.values || [];
+  const dependencyHeaders = dependencyRows[0] || [];
+  const mdeUrlIndex = dependencyHeaders.findIndex(
+    (header) => normalizeText(header) === 'mde_url',
+  );
+  const configByDependency = new Map(
+    activeDependencias.map((item) => [String(item.id_dependencia), item]),
+  );
+  const centralMdeRows = dependencyRows.slice(1)
+    .filter((row) => mdeUrlIndex >= 0 && cleanCellText(row[mdeUrlIndex]));
+
+  for (const row of centralMdeRows) {
+    const dependencyId = cleanCellText(row[0]);
+    const url = cleanCellText(row[mdeUrlIndex]);
+    const existing = configByDependency.get(dependencyId) || {
+      id_dependencia: dependencyId,
+      nombre: cleanCellText(row[1]),
+      enabled: true,
+    };
+    const spreadsheetId = extractSpreadsheetIdFromUrl(url);
+    if (!spreadsheetId) continue;
+    configByDependency.set(dependencyId, {
+      ...existing,
+      spreadsheetId,
+      url,
+      sheetName: await getSheetNameFromUrl(sheets, spreadsheetId, url),
+    });
+  }
+  activeDependencias = Array.from(configByDependency.values())
+    .filter((dependency) => dependency.enabled !== false && dependency.spreadsheetId && dependency.sheetName);
 
   // 1. Cargar catálogos centrales
   console.log('Cargando catálogos de la hoja central...');
@@ -348,7 +410,13 @@ async function syncAllSheets() {
   });
 
   // 2. Procesar cada dependencia
-  for (const dep of activeDependencias) {
+  for (let dependencyIndex = 0; dependencyIndex < activeDependencias.length; dependencyIndex += 1) {
+    if (dependencyIndex > 0 && dependencyIndex % 3 === 0) {
+      console.log('\nPausa de 15 segundos antes del siguiente bloque de 3 dependencias...');
+      await sleep(15000);
+    }
+
+    const dep = activeDependencias[dependencyIndex];
     console.log(`\n--- Procesando: ${dep.nombre} (ID Dep: ${dep.id_dependencia}) ---`);
     console.log(`Spreadsheet ID: ${dep.spreadsheetId}, Hoja: "${dep.sheetName}"`);
 
@@ -990,69 +1058,87 @@ async function syncAllSheets() {
   // 3. Aplicar actualizaciones por lote en la hoja central
   if (indicadoresUpdates.length > 0) {
     console.log(`\nAplicando ${indicadoresUpdates.length} actualizaciones en INDICADORES_PRODUCTO...`);
-    await sheets.spreadsheets.values.batchUpdate({
-      spreadsheetId: centralSpreadsheetId,
-      resource: {
-        valueInputOption: 'USER_ENTERED',
-        data: indicadoresUpdates,
-      },
-    });
+    await withQuotaRetry(
+      () => sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: centralSpreadsheetId,
+        resource: {
+          valueInputOption: 'USER_ENTERED',
+          data: indicadoresUpdates,
+        },
+      }),
+      'actualizaciones de indicadores'
+    );
   }
 
   if (metasUpdates.length > 0) {
     console.log(`Aplicando ${metasUpdates.length} actualizaciones en METAS...`);
-    await sheets.spreadsheets.values.batchUpdate({
-      spreadsheetId: centralSpreadsheetId,
-      resource: {
-        valueInputOption: 'USER_ENTERED',
-        data: metasUpdates,
-      },
-    });
+    await withQuotaRetry(
+      () => sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: centralSpreadsheetId,
+        resource: {
+          valueInputOption: 'USER_ENTERED',
+          data: metasUpdates,
+        },
+      }),
+      'actualizaciones de metas'
+    );
   }
 
   if (avancesUpdates.length > 0) {
     console.log(`Aplicando ${avancesUpdates.length} actualizaciones en AVANCES...`);
-    await sheets.spreadsheets.values.batchUpdate({
-      spreadsheetId: centralSpreadsheetId,
-      resource: {
-        valueInputOption: 'USER_ENTERED',
-        data: avancesUpdates,
-      },
-    });
+    await withQuotaRetry(
+      () => sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: centralSpreadsheetId,
+        resource: {
+          valueInputOption: 'USER_ENTERED',
+          data: avancesUpdates,
+        },
+      }),
+      'actualizaciones de avances'
+    );
   }
 
   // 4. Agregar nuevas filas si existen
   if (newIndicadoresToAppend.length > 0) {
     console.log(`Agregando ${newIndicadoresToAppend.length} nuevos registros a INDICADORES_PRODUCTO...`);
-    await sheets.spreadsheets.values.append({
-      spreadsheetId: centralSpreadsheetId,
-      range: 'INDICADORES_PRODUCTO!A:Q',
-      valueInputOption: 'USER_ENTERED',
-      insertDataOption: 'INSERT_ROWS',
-      resource: { values: newIndicadoresToAppend },
-    });
+    await withQuotaRetry(
+      () => sheets.spreadsheets.values.append({
+        spreadsheetId: centralSpreadsheetId,
+        range: 'INDICADORES_PRODUCTO!A:Q',
+        valueInputOption: 'USER_ENTERED',
+        insertDataOption: 'INSERT_ROWS',
+        resource: { values: newIndicadoresToAppend },
+      }),
+      'nuevos indicadores'
+    );
   }
 
   if (newMetasToAppend.length > 0) {
     console.log(`Agregando ${newMetasToAppend.length} nuevos registros a METAS...`);
-    await sheets.spreadsheets.values.append({
-      spreadsheetId: centralSpreadsheetId,
-      range: 'METAS!A:J',
-      valueInputOption: 'USER_ENTERED',
-      insertDataOption: 'INSERT_ROWS',
-      resource: { values: newMetasToAppend },
-    });
+    await withQuotaRetry(
+      () => sheets.spreadsheets.values.append({
+        spreadsheetId: centralSpreadsheetId,
+        range: 'METAS!A:J',
+        valueInputOption: 'USER_ENTERED',
+        insertDataOption: 'INSERT_ROWS',
+        resource: { values: newMetasToAppend },
+      }),
+      'nuevas metas'
+    );
   }
 
   if (newAvancesToAppend.length > 0) {
     console.log(`Agregando ${newAvancesToAppend.length} nuevos registros a AVANCES...`);
-    await sheets.spreadsheets.values.append({
-      spreadsheetId: centralSpreadsheetId,
-      range: 'AVANCES!A:H',
-      valueInputOption: 'USER_ENTERED',
-      insertDataOption: 'INSERT_ROWS',
-      resource: { values: newAvancesToAppend },
-    });
+    await withQuotaRetry(
+      () => sheets.spreadsheets.values.append({
+        spreadsheetId: centralSpreadsheetId,
+        range: 'AVANCES!A:H',
+        valueInputOption: 'USER_ENTERED',
+        insertDataOption: 'INSERT_ROWS',
+        resource: { values: newAvancesToAppend },
+      }),
+      'nuevos avances'
+    );
   }
 
   console.log('\n=== Sincronización completada exitosamente ===');

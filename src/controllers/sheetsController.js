@@ -32,7 +32,10 @@ const SHEET_COLUMNS = {
     2027: 5,
     2028: 6,
     2029: 7,
-    2030: 8
+    2030: 8,
+    mde_url: 9,
+    mde_compartido_cuenta_servicio: 10,
+    mde_compartido_fsalud: 11
   },
   DESAFIOS:{
     id: 0,

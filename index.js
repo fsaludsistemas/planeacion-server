@@ -9,6 +9,7 @@ const { jwtClient } = require('./src/config/google');
 const { sendEmail } = require('./src/services/sendEmails');
 const { getAllSheetsData, exportToGoogleDocs, createRow, updateRow, deleteRow, addAvance, addMeta, addIndicadorProducto, updateIndicadorProducto, deleteIndicadorProducto, saveEvidenciaWithImportRange, uploadFileToDrive, updateFileInDrive, deleteFileFromDrive } = require('./src/controllers/sheetsController');
 const { syncAllSheets } = require('./scripts/sync-sheets');
+const { getMdeConfig, updateMdeConfig, extractSpreadsheetId } = require('./src/services/mdeConfig');
 config(); 
 
 
@@ -60,6 +61,95 @@ app.post('/sync-sheets', async (req, res) => {
       success: false,
       message: 'Error al sincronizar las hojas de cálculo.',
       error: error.message,
+    });
+  }
+});
+
+app.get('/mde-config/:dependencyId', async (req, res) => {
+  try {
+    const fallbackConfig = getMdeConfig(req.params.dependencyId);
+    const sheets = google.sheets({ version: 'v4', auth: jwtClient });
+    const response = await sheets.spreadsheets.values.get({
+      spreadsheetId: process.env.SPREADSHEET || process.env.spreadsheet,
+      range: 'DEPENDENCIAS!A1:L100',
+    });
+    const rows = response.data.values || [];
+    const headers = rows[0] || [];
+    const mdeUrlIndex = headers.findIndex((header) => String(header).trim().toLowerCase() === 'mde_url');
+    const row = rows.find((item, index) => (
+      index > 0 && String(item[0] || '').trim() === String(req.params.dependencyId).trim()
+    ));
+    const url = mdeUrlIndex >= 0 ? String(row?.[mdeUrlIndex] || '').trim() : '';
+    return res.status(200).json({
+      status: true,
+      data: url ? { ...(fallbackConfig || {}), url, spreadsheetId: extractSpreadsheetId(url) } : (fallbackConfig || null),
+    });
+  } catch (error) {
+    return res.status(500).json({ status: false, message: error.message });
+  }
+});
+
+app.put('/mde-config/:dependencyId', async (req, res) => {
+  try {
+    const url = String(req.body?.url || '').trim();
+    const spreadsheetId = extractSpreadsheetId(url);
+    if (!spreadsheetId) {
+      return res.status(400).json({ status: false, message: 'Ingresa un enlace válido de Google Sheets.' });
+    }
+
+    const sheets = google.sheets({ version: 'v4', auth: jwtClient });
+    const metadata = await sheets.spreadsheets.get({
+      spreadsheetId,
+      fields: 'sheets.properties(sheetId,title)',
+    });
+    const gidMatch = url.match(/(?:#|&)gid=(\d+)/);
+    const requestedGid = gidMatch ? gidMatch[1] : null;
+    const selectedSheet = metadata.data.sheets?.find((sheet) => (
+      requestedGid === null || String(sheet.properties.sheetId) === requestedGid
+    )) || metadata.data.sheets?.[0];
+    if (!selectedSheet?.properties?.title) {
+      return res.status(400).json({ status: false, message: 'No se encontró una pestaña válida en el MDE.' });
+    }
+
+    const centralSpreadsheetId = process.env.SPREADSHEET || process.env.spreadsheet;
+    const dependencyRowsResponse = await sheets.spreadsheets.values.get({
+      spreadsheetId: centralSpreadsheetId,
+      range: 'DEPENDENCIAS!A1:L100',
+    });
+    const dependencyRows = dependencyRowsResponse.data.values || [];
+    const headers = dependencyRows[0] || [];
+    const mdeUrlIndex = headers.findIndex((header) => String(header).trim().toLowerCase() === 'mde_url');
+    const dependencyRowIndex = dependencyRows.findIndex((row, index) => (
+      index > 0 && String(row[0] || '').trim() === String(req.params.dependencyId).trim()
+    ));
+    if (mdeUrlIndex < 0 || dependencyRowIndex < 0) {
+      return res.status(400).json({ status: false, message: 'No se encontró la columna mde_url o la dependencia en la hoja DEPENDENCIAS.' });
+    }
+    const dependencyName = String(dependencyRows[dependencyRowIndex][1] || '').trim();
+    const config = updateMdeConfig({
+      dependencyId: req.params.dependencyId,
+      nombre: dependencyName,
+      url,
+      sheetName: selectedSheet.properties.title,
+    });
+    const columnLetter = String.fromCharCode(65 + mdeUrlIndex);
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: centralSpreadsheetId,
+      range: `DEPENDENCIAS!${columnLetter}${dependencyRowIndex + 1}`,
+      valueInputOption: 'USER_ENTERED',
+      requestBody: { values: [[url]] },
+    });
+
+    return res.status(200).json({
+      status: true,
+      data: { ...config, sheetName: selectedSheet.properties.title },
+      persistedToCentralSheet: true,
+    });
+  } catch (error) {
+    console.error('Error guardando o validando MDE:', error);
+    return res.status(400).json({
+      status: false,
+      message: error.response?.data?.error?.message || error.message,
     });
   }
 });
