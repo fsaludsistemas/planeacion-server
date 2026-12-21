@@ -7,7 +7,7 @@ const { sheetValuesToObject } = require('./src/utils/utils');
 const { config } = require('dotenv');
 const { jwtClient } = require('./src/config/google'); 
 const { sendEmail } = require('./src/services/sendEmails');
-const { getAllSheetsData, exportToGoogleDocs, createRow, updateRow, deleteRow, addAvance, addMeta, addIndicadorProducto, updateIndicadorProducto, deleteIndicadorProducto, saveEvidenciaWithImportRange, uploadFileToDrive, updateFileInDrive, deleteFileFromDrive } = require('./src/controllers/sheetsController');
+const { getAllSheetsData, exportToGoogleDocs, exportToGoogleSlides, createRow, updateRow, deleteRow, addAvance, addMeta, addIndicadorProducto, updateIndicadorProducto, deleteIndicadorProducto, saveEvidenciaWithImportRange, uploadFileToDrive, updateFileInDrive, deleteFileFromDrive } = require('./src/controllers/sheetsController');
 const { syncAllSheets } = require('./scripts/sync-sheets');
 const { getMdeConfig, updateMdeConfig, extractSpreadsheetId } = require('./src/services/mdeConfig');
 config(); 
@@ -32,6 +32,7 @@ app.post('/export-docs', exportToGoogleDocs);
 
 app.post('/evidencias/:id', saveEvidenciaWithImportRange);
 const uploadMiddleware = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } }).single('file');
+app.post('/export-slides', uploadMiddleware, exportToGoogleSlides);
 app.post('/upload-drive', uploadMiddleware, uploadFileToDrive);
 app.put('/upload-drive/:fileId', uploadMiddleware, updateFileInDrive);
 app.delete('/upload-drive/:fileId', deleteFileFromDrive);
