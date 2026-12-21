@@ -98,19 +98,6 @@ app.put('/mde-config/:dependencyId', async (req, res) => {
     }
 
     const sheets = google.sheets({ version: 'v4', auth: jwtClient });
-    const metadata = await sheets.spreadsheets.get({
-      spreadsheetId,
-      fields: 'sheets.properties(sheetId,title)',
-    });
-    const gidMatch = url.match(/(?:#|&)gid=(\d+)/);
-    const requestedGid = gidMatch ? gidMatch[1] : null;
-    const selectedSheet = metadata.data.sheets?.find((sheet) => (
-      requestedGid === null || String(sheet.properties.sheetId) === requestedGid
-    )) || metadata.data.sheets?.[0];
-    if (!selectedSheet?.properties?.title) {
-      return res.status(400).json({ status: false, message: 'No se encontró una pestaña válida en el MDE.' });
-    }
-
     const centralSpreadsheetId = process.env.SPREADSHEET || process.env.spreadsheet;
     const dependencyRowsResponse = await sheets.spreadsheets.values.get({
       spreadsheetId: centralSpreadsheetId,
@@ -119,31 +106,135 @@ app.put('/mde-config/:dependencyId', async (req, res) => {
     const dependencyRows = dependencyRowsResponse.data.values || [];
     const headers = dependencyRows[0] || [];
     const mdeUrlIndex = headers.findIndex((header) => String(header).trim().toLowerCase() === 'mde_url');
+    const serviceAccountShareIndex = headers.findIndex(
+      (header) => String(header).trim().toLowerCase() === 'mde_compartido_cuenta_servicio',
+    );
+    const fsaludShareIndex = headers.findIndex(
+      (header) => String(header).trim().toLowerCase() === 'mde_compartido_fsalud',
+    );
     const dependencyRowIndex = dependencyRows.findIndex((row, index) => (
       index > 0 && String(row[0] || '').trim() === String(req.params.dependencyId).trim()
     ));
-    if (mdeUrlIndex < 0 || dependencyRowIndex < 0) {
-      return res.status(400).json({ status: false, message: 'No se encontró la columna mde_url o la dependencia en la hoja DEPENDENCIAS.' });
+    if (mdeUrlIndex < 0 || serviceAccountShareIndex < 0 || dependencyRowIndex < 0) {
+      return res.status(400).json({ status: false, message: 'No se encontró la columna del MDE, la columna de verificación o la dependencia en la hoja DEPENDENCIAS.' });
     }
-    const dependencyName = String(dependencyRows[dependencyRowIndex][1] || '').trim();
-    const config = updateMdeConfig({
-      dependencyId: req.params.dependencyId,
-      nombre: dependencyName,
-      url,
-      sheetName: selectedSheet.properties.title,
-    });
-    const columnLetter = String.fromCharCode(65 + mdeUrlIndex);
-    await sheets.spreadsheets.values.update({
+
+    const toColumnLetter = (index) => {
+      let column = '';
+      for (let value = index + 1; value > 0; value = Math.floor((value - 1) / 26)) {
+        column = String.fromCharCode(65 + ((value - 1) % 26)) + column;
+      }
+      return column;
+    };
+    const rowNumber = dependencyRowIndex + 1;
+    const urlRange = `DEPENDENCIAS!${toColumnLetter(mdeUrlIndex)}${rowNumber}`;
+    const shareRange = `DEPENDENCIAS!${toColumnLetter(serviceAccountShareIndex)}${rowNumber}`;
+
+    await sheets.spreadsheets.values.batchUpdate({
       spreadsheetId: centralSpreadsheetId,
-      range: `DEPENDENCIAS!${columnLetter}${dependencyRowIndex + 1}`,
-      valueInputOption: 'USER_ENTERED',
-      requestBody: { values: [[url]] },
+      requestBody: {
+        valueInputOption: 'USER_ENTERED',
+        data: [
+          { range: urlRange, values: [[url]] },
+          { range: shareRange, values: [[false]] },
+        ],
+      },
     });
 
+    const gidMatch = url.match(/(?:#|&)gid=(\d+)/);
+    const requestedGid = gidMatch ? gidMatch[1] : null;
+    let shared = null;
+    let verificationStatus = 'unavailable';
+    let verificationMessage = 'El enlace se guardó, pero no se pudo verificar el acceso de la cuenta de servicio.';
+    let sheetName = '';
+
+    try {
+      const metadata = await sheets.spreadsheets.get({
+        spreadsheetId,
+        fields: 'sheets.properties(sheetId,title)',
+      });
+      const selectedSheet = metadata.data.sheets?.find((sheet) => (
+        requestedGid === null || String(sheet.properties.sheetId) === requestedGid
+      )) || metadata.data.sheets?.[0];
+      sheetName = selectedSheet?.properties?.title || '';
+      if (!sheetName) {
+        shared = false;
+        verificationStatus = 'unreadable';
+        verificationMessage = 'El enlace se guardó, pero no se encontró una pestaña legible en el MDE.';
+      } else {
+        const escapedSheetName = sheetName.replace(/'/g, "''");
+        await sheets.spreadsheets.values.get({
+          spreadsheetId,
+          range: `'${escapedSheetName}'!A1`,
+        });
+        shared = true;
+        verificationStatus = 'verified';
+        verificationMessage = 'La cuenta de servicio puede leer el MDE.';
+      }
+    } catch (error) {
+      const statusCode = Number(error.response?.status || error.code);
+      if (statusCode === 403 || statusCode === 404) {
+        shared = false;
+        verificationStatus = 'unreadable';
+        verificationMessage = 'El enlace se guardó, pero la cuenta de servicio no puede leer el MDE. Verifica que el documento esté compartido con esa cuenta.';
+      }
+    }
+
+    try {
+      if (shared === null) {
+        await sheets.spreadsheets.values.clear({
+          spreadsheetId: centralSpreadsheetId,
+          range: shareRange,
+        });
+      } else {
+        await sheets.spreadsheets.values.update({
+          spreadsheetId: centralSpreadsheetId,
+          range: shareRange,
+          valueInputOption: 'USER_ENTERED',
+          requestBody: { values: [[shared]] },
+        });
+      }
+    } catch (error) {
+      console.error('Error guardando el estado de acceso al MDE:', error);
+      return res.status(500).json({
+        status: false,
+        message: 'El enlace del MDE se guardó, pero no se pudo actualizar el check de la cuenta de servicio.',
+      });
+    }
+
+    let config = null;
+    if (shared && sheetName) {
+      const dependencyName = String(dependencyRows[dependencyRowIndex][1] || '').trim();
+      config = updateMdeConfig({
+        dependencyId: req.params.dependencyId,
+        nombre: dependencyName,
+        url,
+        sheetName,
+      });
+    }
+
+    const fsaludValue = dependencyRows[dependencyRowIndex][fsaludShareIndex];
+    const fsaludShared = ['true', '1', 'si', 'sí'].includes(
+      String(fsaludValue ?? '').trim().toLowerCase(),
+    );
     return res.status(200).json({
       status: true,
-      data: { ...config, sheetName: selectedSheet.properties.title },
+      data: {
+        ...(config || {}),
+        id_dependencia: req.params.dependencyId,
+        url,
+        spreadsheetId,
+        ...(sheetName ? { sheetName } : {}),
+      },
       persistedToCentralSheet: true,
+      sharing: {
+        serviceAccount: { shared },
+        fsalud: { shared: fsaludShared },
+      },
+      verification: {
+        status: verificationStatus,
+        message: verificationMessage,
+      },
     });
   } catch (error) {
     console.error('Error guardando o validando MDE:', error);
