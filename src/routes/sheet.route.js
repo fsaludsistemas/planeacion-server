@@ -4,6 +4,7 @@ import multer from "multer";
 import { 
     getAllSheetsData,
     exportToGoogleDocs,
+    exportToGoogleSlides,
     createRow,
     updateRow,
     deleteRow,
@@ -25,6 +26,7 @@ const uploadMiddleware = multer({
 
 router.get('/getAllSheetsData', getAllSheetsData);
 router.post('/export-docs', exportToGoogleDocs);
+router.post('/export-slides', uploadMiddleware, exportToGoogleSlides);
 
 router.post('/evidencias/:id', saveEvidenciaWithImportRange);
 router.put('/upload-drive/:fileId', uploadMiddleware, updateFileInDrive);

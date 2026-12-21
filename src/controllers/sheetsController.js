@@ -447,6 +447,68 @@ export const exportToGoogleDocs = async (req, res) => {
   }
 };
 
+export const exportToGoogleSlides = async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({
+        status: false,
+        message: 'Debes enviar el archivo .pptx para crear la presentación en Google Slides.',
+      });
+    }
+
+    const { title = 'Presentacion de planeacion', shareWith } = req.body;
+    const drive = google.drive({ version: 'v3', auth: jwtClient });
+
+    const fileMetadata = {
+      name: String(title),
+      mimeType: 'application/vnd.google-apps.presentation',
+    };
+
+    if (process.env.DRIVE_FOLDER_ID_CONSOLIDADOS) {
+      fileMetadata.parents = [process.env.DRIVE_FOLDER_ID_CONSOLIDADOS];
+    }
+
+    const media = {
+      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      body: Readable.from(req.file.buffer),
+    };
+
+    const file = await drive.files.create({
+      resource: fileMetadata,
+      media,
+      fields: 'id',
+    });
+
+    const presentationId = file.data.id;
+
+    if (shareWith) {
+      await drive.permissions.create({
+        fileId: presentationId,
+        sendNotificationEmail: true,
+        requestBody: {
+          type: 'user',
+          role: 'writer',
+          emailAddress: shareWith,
+        },
+      });
+    }
+
+    return res.status(201).json({
+      status: true,
+      message: 'Google Slides creado correctamente.',
+      presentationId,
+      url: `https://docs.google.com/presentation/d/${presentationId}/edit`,
+    });
+  } catch (error) {
+    console.error('Error creando Google Slides:', error);
+    return res.status(500).json({
+      status: false,
+      message: 'No se pudo crear la presentación en Google Slides.',
+      error: error.message,
+    });
+  }
+};
+
 
 const updateSheetData = async (req, res) => {
   try {
